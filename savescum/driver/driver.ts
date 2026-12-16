@@ -104,7 +104,9 @@ class SimpleRedisClient {
   private buf: Buffer = Buffer.alloc(0);
   private connected = false;
   private inFlight: {
-    resolve: (r: CmdResult) => void;
+    expected: number;
+    replies: RespValue[];
+    resolve: (r: CmdResult[]) => void;
     timer: ReturnType<typeof setTimeout>;
   } | null = null;
   private chain: Promise<unknown> = Promise.resolve();
@@ -132,7 +134,9 @@ class SimpleRedisClient {
       const cur = this.inFlight;
       this.inFlight = null;
       clearTimeout(cur.timer);
-      cur.resolve({ ok: false, reply: null });
+      const out: CmdResult[] = cur.replies.map((reply) => ({ ok: true, reply }));
+      while (out.length < cur.expected) out.push({ ok: false, reply: null });
+      cur.resolve(out);
     }
   }
 
@@ -169,47 +173,79 @@ class SimpleRedisClient {
   }
 
   private tryDispatch(): void {
-    if (!this.inFlight) return;
-    const parsed = parseRespAt(this.buf, 0);
-    if (!parsed) return;
-    this.buf = this.buf.subarray(parsed.next);
-    const cur = this.inFlight;
-    this.inFlight = null;
-    clearTimeout(cur.timer);
-    if (parsed.val.kind === "malformed") this.close();
-    cur.resolve({ ok: true, reply: parsed.val });
+    while (this.inFlight) {
+      const parsed = parseRespAt(this.buf, 0);
+      if (!parsed) return;
+      this.buf = this.buf.subarray(parsed.next);
+      const cur = this.inFlight;
+      cur.replies.push(parsed.val);
+      if (parsed.val.kind === "malformed") {
+        this.inFlight = null;
+        clearTimeout(cur.timer);
+        this.close();
+        const out: CmdResult[] = cur.replies.map((reply) => ({ ok: true, reply }));
+        while (out.length < cur.expected) out.push({ ok: false, reply: null });
+        cur.resolve(out);
+        return;
+      }
+      if (cur.replies.length >= cur.expected) {
+        this.inFlight = null;
+        clearTimeout(cur.timer);
+        cur.resolve(cur.replies.map((reply) => ({ ok: true, reply })));
+      }
+    }
   }
 
-  private async execOnce(args: string[], timeoutMs: number): Promise<CmdResult> {
+  private async execBatchOnce(cmds: string[][], timeoutMs: number): Promise<CmdResult[]> {
+    if (cmds.length === 0) return [];
     const ok = await this.ensureConnected(Math.min(timeoutMs, 400));
-    if (!ok || !this.sock || this.sock.destroyed) return { ok: false, reply: null };
+    if (!ok || !this.sock || this.sock.destroyed) {
+      return cmds.map(() => ({ ok: false, reply: null }));
+    }
     if (this.buf.length > 0) {
       this.close();
       const ok2 = await this.ensureConnected(Math.min(timeoutMs, 400));
-      if (!ok2 || !this.sock || this.sock.destroyed) return { ok: false, reply: null };
+      if (!ok2 || !this.sock || this.sock.destroyed) {
+        return cmds.map(() => ({ ok: false, reply: null }));
+      }
     }
-    return new Promise<CmdResult>((resolve) => {
+    const wire = Buffer.concat(cmds.map((args) => encodeRespCommand(args)));
+    return new Promise<CmdResult[]>((resolve) => {
       const timer = setTimeout(() => {
         if (this.inFlight) {
+          const cur = this.inFlight;
           this.inFlight = null;
           this.close();
-          resolve({ ok: false, reply: null });
+          const out: CmdResult[] = cur.replies.map((reply) => ({ ok: true, reply }));
+          while (out.length < cur.expected) out.push({ ok: false, reply: null });
+          resolve(out);
         }
       }, timeoutMs);
-      this.inFlight = { resolve, timer };
+      this.inFlight = { expected: cmds.length, replies: [], resolve, timer };
       try {
-        this.sock!.write(encodeRespCommand(args));
+        this.sock!.write(wire);
       } catch {
         clearTimeout(timer);
         this.inFlight = null;
         this.close();
-        resolve({ ok: false, reply: null });
+        resolve(cmds.map(() => ({ ok: false, reply: null })));
       }
     });
   }
 
+  private async execOnce(args: string[], timeoutMs: number): Promise<CmdResult> {
+    const res = await this.execBatchOnce([args], timeoutMs);
+    return res[0] ?? { ok: false, reply: null };
+  }
+
   command(args: string[], timeoutMs = 1200): Promise<CmdResult> {
     const p = this.chain.then(() => this.execOnce(args, timeoutMs));
+    this.chain = p.catch(() => {});
+    return p;
+  }
+
+  pipeline(cmds: string[][], timeoutMs = 1200): Promise<CmdResult[]> {
+    const p = this.chain.then(() => this.execBatchOnce(cmds, timeoutMs));
     this.chain = p.catch(() => {});
     return p;
   }
@@ -229,6 +265,10 @@ class SimpleRedisClient {
 
 const clients = REDIS_NODES.map((addr) => new SimpleRedisClient(addr));
 const txnClients = REDIS_NODES.map((addr) => new SimpleRedisClient(addr));
+// Persistent client pool per node (models real pooled/pipelined Redis clients)
+const burstPools = REDIS_NODES.map((addr) =>
+  Array.from({ length: 4 }, () => new SimpleRedisClient(addr))
+);
 // Track which node indices are believed to be in the Raft cluster (vs standby)
 const activeMemberIndices = new Set<number>(
   Array.from({ length: INITIAL_CLUSTER_SIZE }, (_, i) => i)
@@ -396,6 +436,16 @@ interface TxnRecord {
   expectedCtr: number;
 }
 const ackedTxns: TxnRecord[] = [];
+// Tokens whose writes received a definite server error reply (e.g. -ERR NOLEADER) or confirmed DISCARD
+const abortedListTokensByKey = new Map<string, Map<string, string>>();
+function recordAbortedListToken(key: string, tok: string, reason: string): void {
+  let m = abortedListTokensByKey.get(key);
+  if (!m) {
+    m = new Map<string, string>();
+    abortedListTokensByKey.set(key, m);
+  }
+  m.set(tok, reason);
+}
 let txnSeq = 0;
 let setnxSlot = 0;
 const leadersByTerm = new Map<number, Set<number>>();
@@ -467,7 +517,13 @@ async function opListAppend(workerId: number): Promise<void> {
   const client = pickActiveClient();
   const r = await client.command(["RPUSH", tracker.key, tok], 1200);
   if (!r.ok || !r.reply || r.reply.kind === "error") {
-    tracker.maybeTokens.add(tok);
+    if (r.ok && r.reply?.kind === "error") {
+      // Definite server rejection (not a timeout/disconnect): token must not become visible
+      recordAbortedListToken(tracker.key, tok, `rpush_err:${r.reply.value.slice(0, 40)}`);
+      sdk.reachable("list_append_rejected");
+    } else {
+      tracker.maybeTokens.add(tok);
+    }
     sdk.reachable("list_append_failed");
     return;
   }
@@ -538,6 +594,9 @@ async function opMultiTxn(workerId: number): Promise<void> {
     if (doDiscard) {
       const d = await send(["DISCARD"], 1000);
       if (d.ok && d.reply) {
+        if (d.reply.kind === "simple" && d.reply.value === "OK") {
+          recordAbortedListToken(listKey, tok, "discarded");
+        }
         const probe = await send(["GET", ctrKey], 1000);
         if (probe.ok && probe.reply) {
           const notStuck = !(probe.reply.kind === "simple" && probe.reply.value === "QUEUED");
@@ -603,104 +662,144 @@ async function opMultiTxn(workerId: number): Promise<void> {
   });
 }
 
-// Concurrent burst against a single follower node to stress follower-proxy multiplexing (#25, #26)
+// Concurrent pipelined & transaction burst against a persistent follower pool
 async function opProxyBurst(): Promise<void> {
-  let targetAddr: string | null = null;
+  let targetIdx = -1;
   for (const idx of activeMemberIndices) {
     const info = await getRaftInfo(clients[idx], 400);
     if (info && info.state === "up" && info.role === "follower") {
-      targetAddr = clients[idx].addr;
+      targetIdx = idx;
       break;
     }
   }
-  if (!targetAddr) targetAddr = pickActiveClient().addr;
+  if (targetIdx < 0) {
+    const idxs = Array.from(activeMemberIndices);
+    targetIdx = idxs.length > 0 ? sdk.randomChoice(idxs) : 0;
+  }
+  const targetAddr = clients[targetIdx].addr;
+  const burstClients = burstPools[targetIdx];
 
-  const burstClients = Array.from({ length: 4 }, () => new SimpleRedisClient(targetAddr!));
-  try {
-    await Promise.all([
-      // Socket 0: LRANGE expecting Array of bulk strings
-      (async () => {
-        const r = await burstClients[0].command(["LRANGE", "proxy_list", "0", "-1"], 1000);
-        if (r.ok && r.reply && !isErrorReply(r)) {
-          const valid =
-            r.reply.kind === "array" && r.reply.value.every((el) => el.kind === "bulk");
-          sdk.always("rr_lrange_reply_type", valid, `key=proxy_list_got=${summarizeResp(r.reply)}_node=${targetAddr}`);
-          if (!valid) {
-            console.error(`DEFECT rr_lrange_reply_type burst got=${summarizeResp(r.reply)} node=${targetAddr}`);
-            await dumpDiag("proxy_burst_lrange");
-            await sdk.flush();
-          }
+  await Promise.all([
+    // Socket 0: pipelined LRANGE + GET batch expecting array then bulk/null
+    (async () => {
+      const [r1, r2] = await burstClients[0].pipeline(
+        [
+          ["LRANGE", "proxy_list", "0", "-1"],
+          ["GET", "proxy_ctr"],
+        ],
+        1000
+      );
+      if (r1?.ok && r1.reply && !isErrorReply(r1)) {
+        const valid =
+          r1.reply.kind === "array" && r1.reply.value.every((el) => el.kind === "bulk");
+        sdk.always("rr_lrange_reply_type", valid, `key=proxy_list_got=${summarizeResp(r1.reply)}_node=${targetAddr}`);
+        if (!valid) {
+          console.error(`DEFECT rr_lrange_reply_type burst got=${summarizeResp(r1.reply)} node=${targetAddr}`);
+          await dumpDiag("proxy_burst_lrange");
+          await sdk.flush();
         }
-      })(),
-      // Socket 1: RPUSH expecting integer
-      (async () => {
-        const tok = `pb_${sdk.randomU32().toString(16)}`;
-        const r = await burstClients[1].command(["RPUSH", "proxy_list", tok], 1000);
-        if (r.ok && r.reply && !isErrorReply(r)) {
-          const valid = r.reply.kind === "integer" && r.reply.value >= 1;
-          sdk.always("rr_rpush_reply_type", valid, `key=proxy_list_got=${summarizeResp(r.reply)}_node=${targetAddr}`);
+      }
+      if (r2?.ok && r2.reply && !isErrorReply(r2)) {
+        const valid = r2.reply.kind === "bulk" || r2.reply.kind === "null";
+        sdk.always("rr_kv_reply_type", valid, `key=proxy_ctr_got=${summarizeResp(r2.reply)}_node=${targetAddr}`);
+        if (!valid) {
+          console.error(`DEFECT rr_kv_reply_type burst got=${summarizeResp(r2.reply)} node=${targetAddr}`);
+          await dumpDiag("proxy_burst_get");
+          await sdk.flush();
+        }
+      }
+    })(),
+    // Socket 1: pipelined RPUSH + INCR expecting integer replies
+    (async () => {
+      const tok = `pb_${sdk.randomU32().toString(16)}`;
+      const [r1, r2] = await burstClients[1].pipeline(
+        [
+          ["RPUSH", "proxy_list", tok],
+          ["INCR", "proxy_ctr"],
+        ],
+        1000
+      );
+      if (r1?.ok && r1.reply) {
+        if (r1.reply.kind === "error") {
+          recordAbortedListToken("proxy_list", tok, `burst_rpush_err:${r1.reply.value.slice(0, 40)}`);
+        } else {
+          const valid = r1.reply.kind === "integer" && r1.reply.value >= 1;
+          sdk.always("rr_rpush_reply_type", valid, `key=proxy_list_got=${summarizeResp(r1.reply)}_node=${targetAddr}`);
           if (!valid) {
-            console.error(`DEFECT rr_rpush_reply_type burst got=${summarizeResp(r.reply)} node=${targetAddr}`);
+            console.error(`DEFECT rr_rpush_reply_type burst got=${summarizeResp(r1.reply)} node=${targetAddr}`);
             await dumpDiag("proxy_burst_rpush");
             await sdk.flush();
           }
         }
-      })(),
-      // Socket 2: MULTI + RPUSH + DISCARD + GET (tests #25 stuck MULTI under follower-proxy)
-      (async () => {
-        await burstClients[2].session(async (send) => {
-          const m = await send(["MULTI"], 800);
-          if (!m.ok || m.reply?.kind !== "simple" || m.reply.value !== "OK") return;
-          const q = await send(["RPUSH", "proxy_list", `disc_${sdk.randomU32().toString(16)}`], 800);
-          if (!q.ok || q.reply?.kind !== "simple" || q.reply.value !== "QUEUED") return;
-          const d = await send(["DISCARD"], 800);
-          if (d.ok && d.reply) {
-            const probe = await send(["GET", "_init_probe"], 800);
-            if (probe.ok && probe.reply) {
-              const notStuck = !(probe.reply.kind === "simple" && probe.reply.value === "QUEUED");
-              sdk.always(
-                "rr_multi_no_stuck_state",
-                notStuck,
-                `after=BURST_DISCARD_d=${summarizeResp(d.reply)}_probe=${summarizeResp(probe.reply)}_node=${targetAddr}`
+      }
+      if (r2?.ok && r2.reply && !isErrorReply(r2)) {
+        const valid = r2.reply.kind === "integer" && r2.reply.value >= 1;
+        sdk.always("rr_incr_reply_type", valid, `key=proxy_ctr_got=${summarizeResp(r2.reply)}_node=${targetAddr}`);
+      }
+    })(),
+    // Socket 2: persistent MULTI + RPUSH + DISCARD + GET (keeps socket open across errors)
+    (async () => {
+      await burstClients[2].session(async (send) => {
+        const m = await send(["MULTI"], 800);
+        if (!m.ok || m.reply?.kind !== "simple" || m.reply.value !== "OK") return;
+        const discTok = `disc_${sdk.randomU32().toString(16)}`;
+        const q = await send(["RPUSH", "proxy_list", discTok], 800);
+        if (!q.ok || q.reply?.kind !== "simple" || q.reply.value !== "QUEUED") {
+          await send(["DISCARD"], 600);
+          return;
+        }
+        const d = await send(["DISCARD"], 800);
+        if (d.ok && d.reply) {
+          if (d.reply.kind === "simple" && d.reply.value === "OK") {
+            recordAbortedListToken("proxy_list", discTok, "burst_discarded");
+          }
+          const probe = await send(["GET", "_init_probe"], 800);
+          if (probe.ok && probe.reply) {
+            const notStuck = !(probe.reply.kind === "simple" && probe.reply.value === "QUEUED");
+            sdk.always(
+              "rr_multi_no_stuck_state",
+              notStuck,
+              `after=BURST_DISCARD_d=${summarizeResp(d.reply)}_probe=${summarizeResp(probe.reply)}_node=${targetAddr}`
+            );
+            if (!notStuck) {
+              console.error(
+                `DEFECT rr_multi_no_stuck_state burst DISCARD(${summarizeResp(d.reply)}) -> QUEUED on ${targetAddr}`
               );
-              if (!notStuck) {
-                console.error(
-                  `DEFECT rr_multi_no_stuck_state burst DISCARD(${summarizeResp(d.reply)}) -> QUEUED on ${targetAddr}`
-                );
-                await dumpDiag("proxy_burst_stuck");
-                await sdk.flush();
-              }
-            }
-          }
-        });
-      })(),
-      // Socket 3: MULTI + INCR + EXEC expecting array[1] integer
-      (async () => {
-        await burstClients[3].session(async (send) => {
-          const m = await send(["MULTI"], 800);
-          if (!m.ok || m.reply?.kind !== "simple" || m.reply.value !== "OK") return;
-          const q = await send(["INCR", "proxy_ctr"], 800);
-          if (!q.ok || q.reply?.kind !== "simple" || q.reply.value !== "QUEUED") return;
-          const ex = await send(["EXEC"], 1000);
-          if (ex.ok && ex.reply && ex.reply.kind !== "error" && ex.reply.kind !== "null") {
-            const valid =
-              ex.reply.kind === "array" &&
-              ex.reply.value.length === 1 &&
-              ex.reply.value[0].kind === "integer";
-            sdk.always("rr_exec_reply_valid", valid, `burst_got=${summarizeResp(ex.reply)}_node=${targetAddr}`);
-            if (!valid) {
-              console.error(`DEFECT rr_exec_reply_valid burst got=${summarizeResp(ex.reply)} node=${targetAddr}`);
-              await dumpDiag("proxy_burst_exec");
+              await dumpDiag("proxy_burst_stuck");
               await sdk.flush();
+              burstClients[2].close();
             }
           }
-        });
-      })(),
-    ]);
-    sdk.reachable("proxy_burst_done");
-  } finally {
-    for (const c of burstClients) c.close();
-  }
+        }
+      });
+    })(),
+    // Socket 3: persistent MULTI + INCR + EXEC expecting array[1] integer
+    (async () => {
+      await burstClients[3].session(async (send) => {
+        const m = await send(["MULTI"], 800);
+        if (!m.ok || m.reply?.kind !== "simple" || m.reply.value !== "OK") return;
+        const q = await send(["INCR", "proxy_ctr"], 800);
+        if (!q.ok || q.reply?.kind !== "simple" || q.reply.value !== "QUEUED") {
+          await send(["DISCARD"], 600);
+          return;
+        }
+        const ex = await send(["EXEC"], 1000);
+        if (ex.ok && ex.reply && ex.reply.kind !== "error" && ex.reply.kind !== "null") {
+          const valid =
+            ex.reply.kind === "array" &&
+            ex.reply.value.length === 1 &&
+            ex.reply.value[0].kind === "integer";
+          sdk.always("rr_exec_reply_valid", valid, `burst_got=${summarizeResp(ex.reply)}_node=${targetAddr}`);
+          if (!valid) {
+            console.error(`DEFECT rr_exec_reply_valid burst got=${summarizeResp(ex.reply)} node=${targetAddr}`);
+            await dumpDiag("proxy_burst_exec");
+            await sdk.flush();
+          }
+        }
+      });
+    })(),
+  ]);
+  sdk.reachable("proxy_burst_done");
 }
 
 // Dynamic Raft membership churn: ADD standby nodes and REMOVE + wipeRestart non-leader nodes
@@ -765,6 +864,7 @@ async function opMembershipChurn(): Promise<void> {
         await Bun.sleep(200);
         victim.client.close();
         txnClients[victim.idx].close();
+        for (const bc of burstPools[victim.idx]) bc.close();
         const wiped = await sdk.wipeRestart(victim.client.serviceName);
         sdk.always(
           "rr_wipe_restart_ok",
@@ -1069,9 +1169,48 @@ async function opVerify(): Promise<void> {
     }
   }
 
+  // Check that no explicitly rejected or DISCARDed write ever appeared in state
+  if (abortedListTokensByKey.size > 0) {
+    const keys = Array.from(abortedListTokensByKey.keys());
+    const key = keys[sdk.randomInt(keys.length)];
+    const aborted = abortedListTokensByKey.get(key)!;
+    const r = await client.command(["LRANGE", key, "0", "-1"], 1200);
+    if (r.ok && r.reply?.kind === "array") {
+      const elems = r.reply.value
+        .filter((e): e is { kind: "bulk"; value: string } => e.kind === "bulk")
+        .map((e) => e.value);
+      let leakedTok: string | null = null;
+      let leakedReason = "";
+      for (const el of elems) {
+        const reason = aborted.get(el);
+        if (reason !== undefined) {
+          leakedTok = el;
+          leakedReason = reason;
+          break;
+        }
+      }
+      sdk.always(
+        "rr_no_aborted_write",
+        leakedTok === null,
+        `key=${key}_tok=${leakedTok ?? "none"}_reason=${leakedReason || "ok"}_node=${client.addr}`
+      );
+      if (leakedTok !== null) {
+        console.error(
+          `DEFECT rr_no_aborted_write key=${key} tok=${leakedTok} reason=${leakedReason} visible on ${client.addr}`
+        );
+        await dumpDiag(`aborted_write_${key}`);
+        await sdk.flush();
+      } else {
+        sdk.reachable("aborted_write_checked");
+      }
+    }
+  }
+
+  const upInfos: Array<{ client: SimpleRedisClient; info: RaftInfo }> = [];
   for (const c of clients) {
     const info = await getRaftInfo(c, 500);
     if (!info || info.currentTerm <= 0) continue;
+    if (info.state === "up") upInfos.push({ client: c, info });
     if (info.role === "leader") {
       sdk.explore("raft_leader", String(info.nodeId));
       sdk.explore("raft_term", String(Math.min(20, info.currentTerm)));
@@ -1093,6 +1232,60 @@ async function opVerify(): Promise<void> {
         );
         await dumpDiag(`split_brain_term_${info.currentTerm}`);
         await sdk.flush();
+      }
+    }
+  }
+
+  // Generic liveness check: if >= 3 nodes are up and a majority agree on the same leader & term,
+  // a basic read against a member in that majority must not persistently fail with NOLEADER.
+  if (upInfos.length >= 3) {
+    const quorum = Math.floor(upInfos.length / 2) + 1;
+    const byLeaderTerm = new Map<string, Array<{ client: SimpleRedisClient; info: RaftInfo }>>();
+    for (const entry of upInfos) {
+      if (entry.info.leaderId > 0) {
+        const k = `${entry.info.currentTerm}:${entry.info.leaderId}`;
+        const list = byLeaderTerm.get(k) ?? [];
+        list.push(entry);
+        byLeaderTerm.set(k, list);
+      }
+    }
+    for (const [ltKey, agreed] of byLeaderTerm.entries()) {
+      if (agreed.length >= quorum) {
+        const probeTarget = sdk.randomChoice(agreed);
+        let noleaderCount = 0;
+        for (let attempt = 0; attempt < 3; attempt++) {
+          const pr = await probeTarget.client.command(["GET", "_init_probe"], 800);
+          if (pr.ok && pr.reply?.kind === "error" && pr.reply.value.includes("NOLEADER")) {
+            noleaderCount += 1;
+            if (attempt < 2) await Bun.sleep(150);
+          } else {
+            break;
+          }
+        }
+        if (noleaderCount === 3) {
+          // Re-verify the same node STILL reports up with the same leader/term so we never false-positive on a failover
+          const after = await getRaftInfo(probeTarget.client, 500);
+          if (
+            after &&
+            after.state === "up" &&
+            `${after.currentTerm}:${after.leaderId}` === ltKey
+          ) {
+            sdk.always(
+              "rr_healthy_cluster_available",
+              false,
+              `node=${probeTarget.client.addr}_lt=${ltKey}_agreed=${agreed.length}_up=${upInfos.length}`
+            );
+            console.error(
+              `DEFECT rr_healthy_cluster_available node=${probeTarget.client.addr} returned NOLEADER 3x while healthy leader=${ltKey}`
+            );
+            await dumpDiag("healthy_noleader");
+            await sdk.flush();
+          }
+        } else {
+          sdk.always("rr_healthy_cluster_available", true);
+          sdk.reachable("healthy_cluster_available");
+        }
+        break;
       }
     }
   }
