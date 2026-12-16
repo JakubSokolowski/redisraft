@@ -1,10 +1,18 @@
 import * as net from "node:net";
 import * as sdk from "./savescum.ts";
 
-const REDIS_NODES = (process.env.REDIS_NODES ?? "redis1:6379,redis2:6379,redis3:6379")
+const REDIS_NODES = (
+  process.env.REDIS_NODES ??
+  "redis1:6379,redis2:6379,redis3:6379,redis4:6379,redis5:6379"
+)
   .split(",")
   .map((s) => s.trim())
   .filter(Boolean);
+
+const INITIAL_CLUSTER_SIZE = Math.min(
+  REDIS_NODES.length,
+  Math.max(3, Number(process.env.INITIAL_CLUSTER_SIZE ?? "3"))
+);
 
 const WORKER_COUNT = 3;
 
@@ -18,7 +26,7 @@ type RespValue =
   | { kind: "malformed"; raw: string };
 
 interface CmdResult {
-  ok: boolean; // transport succeeded and we received a RESP frame
+  ok: boolean;
   reply: RespValue | null;
 }
 
@@ -40,12 +48,8 @@ function parseRespAt(buf: Buffer, offset: number): { val: RespValue; next: numbe
   const line = buf.subarray(offset + 1, crlf).toString("utf8");
   const afterLine = crlf + 2;
 
-  if (prefix === "+") {
-    return { val: { kind: "simple", value: line }, next: afterLine };
-  }
-  if (prefix === "-") {
-    return { val: { kind: "error", value: line }, next: afterLine };
-  }
+  if (prefix === "+") return { val: { kind: "simple", value: line }, next: afterLine };
+  if (prefix === "-") return { val: { kind: "error", value: line }, next: afterLine };
   if (prefix === ":") {
     const n = Number(line);
     if (!Number.isFinite(n)) {
@@ -58,9 +62,7 @@ function parseRespAt(buf: Buffer, offset: number): { val: RespValue; next: numbe
     if (!Number.isInteger(len) || len < -1) {
       return { val: { kind: "malformed", raw: `$${line}` }, next: afterLine };
     }
-    if (len === -1) {
-      return { val: { kind: "null" }, next: afterLine };
-    }
+    if (len === -1) return { val: { kind: "null" }, next: afterLine };
     const end = afterLine + len + 2;
     if (buf.length < end) return null;
     const val = buf.subarray(afterLine, afterLine + len).toString("utf8");
@@ -71,9 +73,7 @@ function parseRespAt(buf: Buffer, offset: number): { val: RespValue; next: numbe
     if (!Number.isInteger(count) || count < -1) {
       return { val: { kind: "malformed", raw: `*${line}` }, next: afterLine };
     }
-    if (count === -1) {
-      return { val: { kind: "null" }, next: afterLine };
-    }
+    if (count === -1) return { val: { kind: "null" }, next: afterLine };
     let pos = afterLine;
     const items: RespValue[] = [];
     for (let i = 0; i < count; i++) {
@@ -84,7 +84,6 @@ function parseRespAt(buf: Buffer, offset: number): { val: RespValue; next: numbe
     }
     return { val: { kind: "array", value: items }, next: pos };
   }
-
   return { val: { kind: "malformed", raw: `${prefix}${line}` }, next: afterLine };
 }
 
@@ -98,6 +97,7 @@ function summarizeResp(v: RespValue | null): string {
 
 class SimpleRedisClient {
   readonly addr: string;
+  readonly serviceName: string;
   readonly host: string;
   readonly port: number;
   private sock: net.Socket | null = null;
@@ -113,6 +113,7 @@ class SimpleRedisClient {
     this.addr = addr;
     const [host, portStr] = addr.split(":");
     this.host = host;
+    this.serviceName = host.split(".")[0];
     this.port = Number(portStr ?? "6379");
   }
 
@@ -136,9 +137,7 @@ class SimpleRedisClient {
   }
 
   private async ensureConnected(timeoutMs: number): Promise<boolean> {
-    if (this.connected && this.sock && !this.sock.destroyed) {
-      return true;
-    }
+    if (this.connected && this.sock && !this.sock.destroyed) return true;
     this.close();
     return new Promise<boolean>((resolve) => {
       let settled = false;
@@ -153,7 +152,6 @@ class SimpleRedisClient {
       const sock = net.createConnection({ host: this.host, port: this.port });
       this.sock = sock;
       this.buf = Buffer.alloc(0);
-
       sock.on("connect", () => {
         this.connected = true;
         done(true);
@@ -178,38 +176,27 @@ class SimpleRedisClient {
     const cur = this.inFlight;
     this.inFlight = null;
     clearTimeout(cur.timer);
-    if (parsed.val.kind === "malformed") {
-      this.close();
-    }
+    if (parsed.val.kind === "malformed") this.close();
     cur.resolve({ ok: true, reply: parsed.val });
   }
 
   private async execOnce(args: string[], timeoutMs: number): Promise<CmdResult> {
     const ok = await this.ensureConnected(Math.min(timeoutMs, 400));
-    if (!ok || !this.sock || this.sock.destroyed) {
-      return { ok: false, reply: null };
-    }
-    // Discard any unexpected leftover bytes only when starting a fresh idle command?
-    // Actually if unexpected bytes arrived while idle, close so we never desync!
+    if (!ok || !this.sock || this.sock.destroyed) return { ok: false, reply: null };
     if (this.buf.length > 0) {
       this.close();
       const ok2 = await this.ensureConnected(Math.min(timeoutMs, 400));
-      if (!ok2 || !this.sock || this.sock.destroyed) {
-        return { ok: false, reply: null };
-      }
+      if (!ok2 || !this.sock || this.sock.destroyed) return { ok: false, reply: null };
     }
-
     return new Promise<CmdResult>((resolve) => {
       const timer = setTimeout(() => {
         if (this.inFlight) {
           this.inFlight = null;
-          // Destroy timed-out socket so delayed replies can never cross into future commands
           this.close();
           resolve({ ok: false, reply: null });
         }
       }, timeoutMs);
       this.inFlight = { resolve, timer };
-
       try {
         this.sock!.write(encodeRespCommand(args));
       } catch {
@@ -227,8 +214,9 @@ class SimpleRedisClient {
     return p;
   }
 
-  // Run a sequence of commands atomically on the same connection without interleaving
-  async session<T>(fn: (send: (args: string[], timeoutMs?: number) => Promise<CmdResult>) => Promise<T>): Promise<T> {
+  async session<T>(
+    fn: (send: (args: string[], timeoutMs?: number) => Promise<CmdResult>) => Promise<T>
+  ): Promise<T> {
     let result!: T;
     const p = this.chain.then(async () => {
       result = await fn((args, timeoutMs = 1200) => this.execOnce(args, timeoutMs));
@@ -240,8 +228,11 @@ class SimpleRedisClient {
 }
 
 const clients = REDIS_NODES.map((addr) => new SimpleRedisClient(addr));
-// Dedicated transaction clients so MULTI/EXEC/DISCARD sessions never interleave with other ops
 const txnClients = REDIS_NODES.map((addr) => new SimpleRedisClient(addr));
+// Track which node indices are believed to be in the Raft cluster (vs standby)
+const activeMemberIndices = new Set<number>(
+  Array.from({ length: INITIAL_CLUSTER_SIZE }, (_, i) => i)
+);
 
 interface RaftInfo {
   nodeId: number;
@@ -293,15 +284,14 @@ async function dumpDiag(tag: string): Promise<void> {
 }
 
 async function waitForClusterReady(): Promise<void> {
-  console.log(`driver: waiting for ${REDIS_NODES.length}-node Redis-Raft cluster`);
-  // 1. Wait for PING on all nodes
+  console.log(
+    `driver: waiting for ${REDIS_NODES.length}-node pool (initial cluster=${INITIAL_CLUSTER_SIZE})`
+  );
   for (let attempt = 1; attempt <= 200; attempt++) {
     let up = 0;
     for (const c of clients) {
       const r = await c.command(["PING"], 500);
-      if (r.ok && r.reply?.kind === "simple" && r.reply.value === "PONG") {
-        up += 1;
-      }
+      if (r.ok && r.reply?.kind === "simple" && r.reply.value === "PONG") up += 1;
     }
     if (up === clients.length) {
       console.log(`driver: all ${clients.length} redis nodes responding to PING attempt=${attempt}`);
@@ -311,26 +301,20 @@ async function waitForClusterReady(): Promise<void> {
     await Bun.sleep(100);
   }
 
-  // 2. Init cluster on node 1 if uninitialized
   const info1 = await getRaftInfo(clients[0], 1000);
   if (info1 && info1.state === "uninitialized") {
     const initRes = await clients[0].command(["RAFT.CLUSTER", "INIT"], 2000);
     console.log(`driver: RAFT.CLUSTER INIT on ${clients[0].addr} -> ${summarizeResp(initRes.reply)}`);
   }
 
-  // Wait for node 1 to become leader
   for (let attempt = 1; attempt <= 150; attempt++) {
     const info = await getRaftInfo(clients[0], 800);
-    if (info && info.state === "up" && info.role === "leader") {
-      console.log(`driver: ${clients[0].addr} is leader term=${info.currentTerm} attempt=${attempt}`);
-      break;
-    }
+    if (info && info.state === "up" && info.role === "leader") break;
     if (attempt === 150) throw new Error("timed out waiting for redis1 leader");
     await Bun.sleep(100);
   }
 
-  // 3. Join nodes 2..N
-  for (let i = 1; i < clients.length; i++) {
+  for (let i = 1; i < INITIAL_CLUSTER_SIZE; i++) {
     const info = await getRaftInfo(clients[i], 800);
     if (info && info.state === "uninitialized") {
       const joinRes = await clients[i].command(["RAFT.CLUSTER", "JOIN", REDIS_NODES[0]], 2000);
@@ -338,28 +322,28 @@ async function waitForClusterReady(): Promise<void> {
     }
   }
 
-  // 4. Wait until all nodes are up with 3 voting nodes and a leader
   for (let attempt = 1; attempt <= 200; attempt++) {
     let leaders = 0;
     let ready = 0;
-    for (const c of clients) {
-      const info = await getRaftInfo(c, 800);
-      if (info && info.state === "up" && info.numVotingNodes >= clients.length) {
+    for (let i = 0; i < INITIAL_CLUSTER_SIZE; i++) {
+      const info = await getRaftInfo(clients[i], 800);
+      if (info && info.state === "up" && info.numVotingNodes >= INITIAL_CLUSTER_SIZE) {
         ready += 1;
         if (info.role === "leader") leaders += 1;
       }
     }
-    if (ready === clients.length && leaders === 1) {
-      // Confirm write works before setup_complete
+    if (ready === INITIAL_CLUSTER_SIZE && leaders === 1) {
       const w = await clients[0].command(["SET", "_init_probe", "ok"], 1500);
       if (w.ok && w.reply?.kind === "simple" && w.reply.value === "OK") {
-        console.log(`driver: 3-node Redis-Raft cluster healthy attempt=${attempt}`);
+        console.log(
+          `driver: ${INITIAL_CLUSTER_SIZE}-node cluster healthy (+ ${clients.length - INITIAL_CLUSTER_SIZE} standby) attempt=${attempt}`
+        );
         return;
       }
     }
     await Bun.sleep(100);
   }
-  throw new Error("timed out waiting for Redis-Raft 3-node cluster formation");
+  throw new Error("timed out waiting for Redis-Raft cluster formation");
 }
 
 await waitForClusterReady();
@@ -367,16 +351,17 @@ await waitForClusterReady();
 const prepared = await sdk.prepareWorkload({ defaultEngine: "swarm" });
 sdk.setupComplete();
 await sdk.flush();
-console.log(`driver: setup_complete sent, starting Redis-Raft 3-node ${prepared.engine} workload`);
+console.log(
+  `driver: setup_complete sent, starting Redis-Raft ${REDIS_NODES.length}-node pool ${prepared.engine} workload`
+);
 
 // --- Ground truth trackers ---
 
-// 1. Per-worker monotonic KV keys
 interface KvRecord {
   key: string;
   ackedVer: number;
   ackedVal: string;
-  clean: boolean; // true if no ambiguous/failed SET ever occurred on this key
+  clean: boolean;
 }
 let kvCounter = 0;
 const workerKv: KvRecord[] = Array.from({ length: WORKER_COUNT + 1 }, (_, i) => ({
@@ -387,7 +372,6 @@ const workerKv: KvRecord[] = Array.from({ length: WORKER_COUNT + 1 }, (_, i) => 
 }));
 const ackedKvMap = new Map<string, KvRecord>();
 
-// 2. Per-worker append-only lists
 interface ListTracker {
   key: string;
   ackedTokens: string[];
@@ -400,13 +384,11 @@ const workerLists: ListTracker[] = Array.from({ length: WORKER_COUNT + 1 }, (_, 
 }));
 let listSeq = 0;
 
-// 3. Per-worker monotonic counters
 const workerCounters = Array.from({ length: WORKER_COUNT + 1 }, (_, i) => ({
   key: `ctr_w${i}`,
   ackedVal: 0,
 }));
 
-// 4. MULTI/EXEC committed transactions
 interface TxnRecord {
   listKey: string;
   ctrKey: string;
@@ -415,15 +397,20 @@ interface TxnRecord {
 }
 const ackedTxns: TxnRecord[] = [];
 let txnSeq = 0;
-
-// 5. SET NX mutual exclusion slots
 let setnxSlot = 0;
-
-// 6. Leaders observed per Raft term (node_id set)
 const leadersByTerm = new Map<number, Set<number>>();
+let membershipBusy = false;
 
-function pickClient(): SimpleRedisClient {
-  return sdk.randomChoice(clients);
+function pickActiveClient(): SimpleRedisClient {
+  const idxs = Array.from(activeMemberIndices);
+  if (idxs.length === 0) return sdk.randomChoice(clients);
+  return clients[sdk.randomChoice(idxs)];
+}
+
+function pickActiveTxnClient(): SimpleRedisClient {
+  const idxs = Array.from(activeMemberIndices);
+  if (idxs.length === 0) return sdk.randomChoice(txnClients);
+  return txnClients[sdk.randomChoice(idxs)];
 }
 
 function isErrorReply(r: CmdResult): boolean {
@@ -432,11 +419,9 @@ function isErrorReply(r: CmdResult): boolean {
 
 async function quorumBarrier(): Promise<number | null> {
   for (let i = 0; i < clients.length; i++) {
-    const c = pickClient();
+    const c = pickActiveClient();
     const r = await c.command(["INCR", "_barrier"], 1500);
-    if (r.ok && r.reply?.kind === "integer") {
-      return r.reply.value;
-    }
+    if (r.ok && r.reply?.kind === "integer") return r.reply.value;
   }
   return null;
 }
@@ -447,10 +432,9 @@ async function opKvWrite(workerId: number): Promise<void> {
   const rec = workerKv[workerId];
   const nextVer = rec.ackedVer + 1;
   const val = `v${nextVer}_${workerId}_${sdk.randomU32().toString(16)}`;
-  const client = pickClient();
+  const client = pickActiveClient();
   const r = await client.command(["SET", rec.key, val], 1200);
-  if (!r.ok || !r.reply) {
-    // Ambiguous outcome: mark key non-clean and rotate worker to a fresh key
+  if (!r.ok || !r.reply || r.reply.kind === "error") {
     const existing = ackedKvMap.get(rec.key);
     if (existing) existing.clean = false;
     workerKv[workerId] = {
@@ -460,18 +444,6 @@ async function opKvWrite(workerId: number): Promise<void> {
       clean: true,
     };
     sdk.reachable("kv_write_failed");
-    return;
-  }
-  if (r.reply.kind === "error") {
-    const existing = ackedKvMap.get(rec.key);
-    if (existing) existing.clean = false;
-    workerKv[workerId] = {
-      key: `kv_w${workerId}_${++kvCounter}`,
-      ackedVer: 0,
-      ackedVal: "",
-      clean: true,
-    };
-    sdk.reachable("kv_write_error");
     return;
   }
   const okType = r.reply.kind === "simple" && r.reply.value === "OK";
@@ -492,10 +464,9 @@ async function opKvWrite(workerId: number): Promise<void> {
 async function opListAppend(workerId: number): Promise<void> {
   const tracker = workerLists[workerId];
   const tok = `t${++listSeq}_w${workerId}_${sdk.randomU32().toString(16)}`;
-  const client = pickClient();
+  const client = pickActiveClient();
   const r = await client.command(["RPUSH", tracker.key, tok], 1200);
   if (!r.ok || !r.reply || r.reply.kind === "error") {
-    // Ambiguous: token might or might not have been appended
     tracker.maybeTokens.add(tok);
     sdk.reachable("list_append_failed");
     return;
@@ -515,7 +486,7 @@ async function opListAppend(workerId: number): Promise<void> {
 
 async function opCounterIncr(workerId: number): Promise<void> {
   const ctr = workerCounters[workerId];
-  const client = pickClient();
+  const client = pickActiveClient();
   const r = await client.command(["INCR", ctr.key], 1200);
   if (!r.ok || !r.reply || r.reply.kind === "error") {
     sdk.reachable("incr_failed");
@@ -536,19 +507,16 @@ async function opCounterIncr(workerId: number): Promise<void> {
     await dumpDiag("incr_mono");
     await sdk.flush();
   }
-  if (r.reply.value > ctr.ackedVal) {
-    ctr.ackedVal = r.reply.value;
-  }
+  if (r.reply.value > ctr.ackedVal) ctr.ackedVal = r.reply.value;
   sdk.reachable("incr_acked");
 }
 
 async function opMultiTxn(workerId: number): Promise<void> {
-  const nodeIdx = sdk.randomInt(txnClients.length);
-  const client = txnClients[nodeIdx];
+  const client = pickActiveTxnClient();
   const listKey = `txlist_${workerId}`;
   const ctrKey = `txctr_${workerId}`;
   const tok = `tx${++txnSeq}_w${workerId}_${sdk.randomU32().toString(16)}`;
-  const doDiscard = sdk.randomInt(4) === 0;
+  const doDiscard = sdk.randomInt(3) === 0;
 
   await client.session(async (send) => {
     const m = await send(["MULTI"], 1000);
@@ -570,7 +538,6 @@ async function opMultiTxn(workerId: number): Promise<void> {
     if (doDiscard) {
       const d = await send(["DISCARD"], 1000);
       if (d.ok && d.reply) {
-        // Follow-up command on SAME connection must not be stuck in MULTI ("QUEUED")
         const probe = await send(["GET", ctrKey], 1000);
         if (probe.ok && probe.reply) {
           const notStuck = !(probe.reply.kind === "simple" && probe.reply.value === "QUEUED");
@@ -595,11 +562,8 @@ async function opMultiTxn(workerId: number): Promise<void> {
     }
 
     const ex = await send(["EXEC"], 1200);
-    if (!ex.ok || !ex.reply) {
-      return;
-    }
+    if (!ex.ok || !ex.reply) return;
     if (ex.reply.kind === "error") {
-      // Even after failed EXEC, follow-up on same connection should not be stuck in MULTI
       const probe = await send(["GET", ctrKey], 1000);
       if (probe.ok && probe.reply) {
         const notStuck = !(probe.reply.kind === "simple" && probe.reply.value === "QUEUED");
@@ -619,19 +583,13 @@ async function opMultiTxn(workerId: number): Promise<void> {
       }
       return;
     }
-    if (ex.reply.kind === "null") {
-      return;
-    }
+    if (ex.reply.kind === "null") return;
     const validExec =
       ex.reply.kind === "array" &&
       ex.reply.value.length === 2 &&
       ex.reply.value[0].kind === "integer" &&
       ex.reply.value[1].kind === "integer";
-    sdk.always(
-      "rr_exec_reply_valid",
-      validExec,
-      `got=${summarizeResp(ex.reply)}_node=${client.addr}`
-    );
+    sdk.always("rr_exec_reply_valid", validExec, `got=${summarizeResp(ex.reply)}_node=${client.addr}`);
     if (!validExec) {
       console.error(`DEFECT rr_exec_reply_valid got=${summarizeResp(ex.reply)} node=${client.addr}`);
       await dumpDiag("exec_reply_invalid");
@@ -645,11 +603,206 @@ async function opMultiTxn(workerId: number): Promise<void> {
   });
 }
 
+// Concurrent burst against a single follower node to stress follower-proxy multiplexing (#25, #26)
+async function opProxyBurst(): Promise<void> {
+  let targetAddr: string | null = null;
+  for (const idx of activeMemberIndices) {
+    const info = await getRaftInfo(clients[idx], 400);
+    if (info && info.state === "up" && info.role === "follower") {
+      targetAddr = clients[idx].addr;
+      break;
+    }
+  }
+  if (!targetAddr) targetAddr = pickActiveClient().addr;
+
+  const burstClients = Array.from({ length: 4 }, () => new SimpleRedisClient(targetAddr!));
+  try {
+    await Promise.all([
+      // Socket 0: LRANGE expecting Array of bulk strings
+      (async () => {
+        const r = await burstClients[0].command(["LRANGE", "proxy_list", "0", "-1"], 1000);
+        if (r.ok && r.reply && !isErrorReply(r)) {
+          const valid =
+            r.reply.kind === "array" && r.reply.value.every((el) => el.kind === "bulk");
+          sdk.always("rr_lrange_reply_type", valid, `key=proxy_list_got=${summarizeResp(r.reply)}_node=${targetAddr}`);
+          if (!valid) {
+            console.error(`DEFECT rr_lrange_reply_type burst got=${summarizeResp(r.reply)} node=${targetAddr}`);
+            await dumpDiag("proxy_burst_lrange");
+            await sdk.flush();
+          }
+        }
+      })(),
+      // Socket 1: RPUSH expecting integer
+      (async () => {
+        const tok = `pb_${sdk.randomU32().toString(16)}`;
+        const r = await burstClients[1].command(["RPUSH", "proxy_list", tok], 1000);
+        if (r.ok && r.reply && !isErrorReply(r)) {
+          const valid = r.reply.kind === "integer" && r.reply.value >= 1;
+          sdk.always("rr_rpush_reply_type", valid, `key=proxy_list_got=${summarizeResp(r.reply)}_node=${targetAddr}`);
+          if (!valid) {
+            console.error(`DEFECT rr_rpush_reply_type burst got=${summarizeResp(r.reply)} node=${targetAddr}`);
+            await dumpDiag("proxy_burst_rpush");
+            await sdk.flush();
+          }
+        }
+      })(),
+      // Socket 2: MULTI + RPUSH + DISCARD + GET (tests #25 stuck MULTI under follower-proxy)
+      (async () => {
+        await burstClients[2].session(async (send) => {
+          const m = await send(["MULTI"], 800);
+          if (!m.ok || m.reply?.kind !== "simple" || m.reply.value !== "OK") return;
+          const q = await send(["RPUSH", "proxy_list", `disc_${sdk.randomU32().toString(16)}`], 800);
+          if (!q.ok || q.reply?.kind !== "simple" || q.reply.value !== "QUEUED") return;
+          const d = await send(["DISCARD"], 800);
+          if (d.ok && d.reply) {
+            const probe = await send(["GET", "_init_probe"], 800);
+            if (probe.ok && probe.reply) {
+              const notStuck = !(probe.reply.kind === "simple" && probe.reply.value === "QUEUED");
+              sdk.always(
+                "rr_multi_no_stuck_state",
+                notStuck,
+                `after=BURST_DISCARD_d=${summarizeResp(d.reply)}_probe=${summarizeResp(probe.reply)}_node=${targetAddr}`
+              );
+              if (!notStuck) {
+                console.error(
+                  `DEFECT rr_multi_no_stuck_state burst DISCARD(${summarizeResp(d.reply)}) -> QUEUED on ${targetAddr}`
+                );
+                await dumpDiag("proxy_burst_stuck");
+                await sdk.flush();
+              }
+            }
+          }
+        });
+      })(),
+      // Socket 3: MULTI + INCR + EXEC expecting array[1] integer
+      (async () => {
+        await burstClients[3].session(async (send) => {
+          const m = await send(["MULTI"], 800);
+          if (!m.ok || m.reply?.kind !== "simple" || m.reply.value !== "OK") return;
+          const q = await send(["INCR", "proxy_ctr"], 800);
+          if (!q.ok || q.reply?.kind !== "simple" || q.reply.value !== "QUEUED") return;
+          const ex = await send(["EXEC"], 1000);
+          if (ex.ok && ex.reply && ex.reply.kind !== "error" && ex.reply.kind !== "null") {
+            const valid =
+              ex.reply.kind === "array" &&
+              ex.reply.value.length === 1 &&
+              ex.reply.value[0].kind === "integer";
+            sdk.always("rr_exec_reply_valid", valid, `burst_got=${summarizeResp(ex.reply)}_node=${targetAddr}`);
+            if (!valid) {
+              console.error(`DEFECT rr_exec_reply_valid burst got=${summarizeResp(ex.reply)} node=${targetAddr}`);
+              await dumpDiag("proxy_burst_exec");
+              await sdk.flush();
+            }
+          }
+        });
+      })(),
+    ]);
+    sdk.reachable("proxy_burst_done");
+  } finally {
+    for (const c of burstClients) c.close();
+  }
+}
+
+// Dynamic Raft membership churn: ADD standby nodes and REMOVE + wipeRestart non-leader nodes
+async function opMembershipChurn(): Promise<void> {
+  if (membershipBusy || clients.length <= 3) return;
+  membershipBusy = true;
+  try {
+    let leader: { idx: number; client: SimpleRedisClient; info: RaftInfo } | null = null;
+    const followers: Array<{ idx: number; client: SimpleRedisClient; info: RaftInfo }> = [];
+    const standbys: Array<{ idx: number; client: SimpleRedisClient; info: RaftInfo }> = [];
+
+    for (let i = 0; i < clients.length; i++) {
+      const info = await getRaftInfo(clients[i], 500);
+      if (!info) continue;
+      if (info.state === "uninitialized") {
+        activeMemberIndices.delete(i);
+        standbys.push({ idx: i, client: clients[i], info });
+      } else if (info.state === "up") {
+        activeMemberIndices.add(i);
+        if (info.role === "leader") {
+          leader = { idx: i, client: clients[i], info };
+        } else {
+          followers.push({ idx: i, client: clients[i], info });
+        }
+      }
+    }
+
+    if (!leader) return;
+    const liveClusterCount = 1 + followers.length;
+
+    // Prefer joining when below 4 members, or 50% chance when standby exists
+    const shouldJoin =
+      standbys.length > 0 && (liveClusterCount <= 3 || sdk.randomInt(2) === 0);
+
+    if (shouldJoin) {
+      const target = sdk.randomChoice(standbys);
+      const res = await target.client.command(["RAFT.CLUSTER", "JOIN", leader.client.addr], 2000);
+      sdk.reachable("membership_join_requested");
+      if (res.ok && res.reply?.kind === "simple" && res.reply.value === "OK") {
+        activeMemberIndices.add(target.idx);
+        sdk.reachable("membership_join_acked");
+        sdk.explore("cluster_membership", `join_${target.client.serviceName}`);
+      }
+      return;
+    }
+
+    // Remove a follower only when >= 4 live nodes so removing 1 keeps >= 3 for quorum
+    if (liveClusterCount >= 4 && followers.length >= 2) {
+      const victim = sdk.randomChoice(followers);
+      if (victim.info.nodeId <= 0) return;
+      const rem = await leader.client.command(
+        ["RAFT.NODE", "REMOVE", String(victim.info.nodeId)],
+        2000
+      );
+      if (rem.ok && rem.reply?.kind === "simple" && rem.reply.value === "OK") {
+        activeMemberIndices.delete(victim.idx);
+        sdk.reachable("membership_remove_acked");
+        sdk.explore("cluster_membership", `remove_${victim.client.serviceName}`);
+
+        // Give the cluster a beat to replicate REMOVE_NODE, then wipe & restart the removed node
+        // back to a pristine uninitialized state so it can rejoin cleanly later.
+        await Bun.sleep(200);
+        victim.client.close();
+        txnClients[victim.idx].close();
+        const wiped = await sdk.wipeRestart(victim.client.serviceName);
+        sdk.always(
+          "rr_wipe_restart_ok",
+          wiped,
+          `service=${victim.client.serviceName}_nodeId=${victim.info.nodeId}`
+        );
+        if (wiped) {
+          sdk.reachable("membership_wipe_restart_ok");
+          // Wait briefly for the freshly wiped container to bind port 6379 and confirm clean state
+          for (let attempt = 0; attempt < 25; attempt++) {
+            await Bun.sleep(80);
+            const postInfo = await getRaftInfo(victim.client, 400);
+            if (postInfo) {
+              const isClean = postInfo.state === "uninitialized";
+              sdk.always(
+                "rr_wipe_restart_clean_state",
+                isClean,
+                `service=${victim.client.serviceName}_state=${postInfo.state}`
+              );
+              if (isClean) {
+                sdk.reachable("membership_wipe_verified_clean");
+              }
+              break;
+            }
+          }
+        }
+      }
+    }
+  } finally {
+    membershipBusy = false;
+  }
+}
+
 async function opSetNxRace(): Promise<void> {
   const slot = ++setnxSlot;
   const key = `nx_${slot}`;
-  const c1 = pickClient();
-  const c2 = pickClient();
+  const c1 = pickActiveClient();
+  const c2 = pickActiveClient();
   const [r1, r2] = await Promise.all([
     c1.command(["SET", key, "w1", "NX"], 1000),
     c2.command(["SET", key, "w2", "NX"], 1000),
@@ -669,21 +822,19 @@ async function opSetNxRace(): Promise<void> {
 async function opChurnWrite(): Promise<void> {
   const idx = sdk.randomInt(16);
   const payload = `c_${sdk.randomU32().toString(16)}_` + "Z".repeat(4096);
-  const r = await pickClient().command(["SET", `churn_${idx}`, payload], 1000);
+  const r = await pickActiveClient().command(["SET", `churn_${idx}`, payload], 1000);
   if (r.ok && r.reply?.kind === "simple" && r.reply.value === "OK") {
     sdk.reachable("churn_write_acked");
   }
 }
 
 async function opVerify(): Promise<void> {
-  const client = pickClient();
+  const client = pickActiveClient();
 
-  // 1. Verify acked KV key (linearizable quorum read + permanent durability)
   if (ackedKvMap.size > 0) {
     const keys = Array.from(ackedKvMap.keys());
     const key = keys[sdk.randomInt(keys.length)];
     const exp = ackedKvMap.get(key)!;
-    // Snapshot lower bound BEFORE sending GET so concurrent newer writes never false-positive
     const minVer = exp.ackedVer;
     const r = await client.command(["GET", key], 1200);
     if (r.ok && r.reply && !isErrorReply(r)) {
@@ -698,9 +849,7 @@ async function opVerify(): Promise<void> {
           r.reply.kind === "bulk" ? Number(r.reply.value.split("_")[0]?.slice(1) ?? "-1") : 0;
         const staleOrMissing =
           r.reply.kind === "null" || !Number.isFinite(gotVer) || gotVer < minVer;
-
         if (staleOrMissing) {
-          // Since quorum-reads=yes and GET started after SET(minVer) was acked, this is at minimum a stale read!
           sdk.always(
             "rr_quorum_read_no_stale",
             false,
@@ -712,10 +861,9 @@ async function opVerify(): Promise<void> {
           await dumpDiag(`kv_stale_${key}`);
           await sdk.flush();
 
-          // Confirm whether data is permanently lost after a quorum barrier write
           const barrier = await quorumBarrier();
           if (barrier !== null) {
-            const r2 = await pickClient().command(["GET", key], 1200);
+            const r2 = await pickActiveClient().command(["GET", key], 1200);
             if (r2.ok && r2.reply && (r2.reply.kind === "bulk" || r2.reply.kind === "null")) {
               const gotVer2 =
                 r2.reply.kind === "bulk" ? Number(r2.reply.value.split("_")[0]?.slice(1) ?? "-1") : 0;
@@ -743,11 +891,9 @@ async function opVerify(): Promise<void> {
     }
   }
 
-  // 2. Verify append-only list (type sanity, no duplicates, ordering, durability)
   const nonEmptyLists = workerLists.filter((l) => l.ackedTokens.length > 0);
   if (nonEmptyLists.length > 0) {
     const tracker = nonEmptyLists[sdk.randomInt(nonEmptyLists.length)];
-    // Snapshot acknowledged tokens BEFORE sending LRANGE
     const expectedBeforeRead = [...tracker.ackedTokens];
     const r = await client.command(["LRANGE", tracker.key, "0", "-1"], 1200);
     if (r.ok && r.reply && !isErrorReply(r)) {
@@ -760,7 +906,6 @@ async function opVerify(): Promise<void> {
         await sdk.flush();
       } else {
         const elems = (r.reply.value as Array<{ kind: "bulk"; value: string }>).map((e) => e.value);
-        // Check no duplicates
         const seen = new Set<string>();
         let dupTok: string | null = null;
         for (const el of elems) {
@@ -777,7 +922,6 @@ async function opVerify(): Promise<void> {
           await sdk.flush();
         }
 
-        // Check relative ordering of tokens acked prior to LRANGE
         let lastIdx = -1;
         let orderOk = true;
         let missingTok: string | null = null;
@@ -811,7 +955,7 @@ async function opVerify(): Promise<void> {
 
           const barrier = await quorumBarrier();
           if (barrier !== null) {
-            const r2 = await pickClient().command(["LRANGE", tracker.key, "0", "-1"], 1200);
+            const r2 = await pickActiveClient().command(["LRANGE", tracker.key, "0", "-1"], 1200);
             if (r2.ok && r2.reply?.kind === "array") {
               const elems2 = r2.reply.value
                 .filter((e): e is { kind: "bulk"; value: string } => e.kind === "bulk")
@@ -839,7 +983,6 @@ async function opVerify(): Promise<void> {
     }
   }
 
-  // 3. Verify acked counter durability
   const activeCtrs = workerCounters.filter((c) => c.ackedVal > 0);
   if (activeCtrs.length > 0) {
     const ctr = activeCtrs[sdk.randomInt(activeCtrs.length)];
@@ -850,7 +993,7 @@ async function opVerify(): Promise<void> {
       if (got < minVal) {
         const barrier = await quorumBarrier();
         if (barrier !== null) {
-          const r2 = await pickClient().command(["GET", ctr.key], 1200);
+          const r2 = await pickActiveClient().command(["GET", ctr.key], 1200);
           if (r2.ok && r2.reply && (r2.reply.kind === "bulk" || r2.reply.kind === "null")) {
             const got2 = r2.reply.kind === "bulk" ? Number(r2.reply.value) : 0;
             const ok = got2 >= minVal;
@@ -868,7 +1011,6 @@ async function opVerify(): Promise<void> {
     }
   }
 
-  // 4. Verify committed MULTI/EXEC transaction durability
   if (ackedTxns.length > 0) {
     const tx = ackedTxns[sdk.randomInt(ackedTxns.length)];
     const [lr, cr] = await Promise.all([
@@ -890,7 +1032,7 @@ async function opVerify(): Promise<void> {
       if (!hasTok || gotCtr < tx.expectedCtr) {
         const barrier = await quorumBarrier();
         if (barrier !== null) {
-          const c2 = pickClient();
+          const c2 = pickActiveClient();
           const [lr2, cr2] = await Promise.all([
             c2.command(["LRANGE", tx.listKey, "0", "-1"], 1200),
             c2.command(["GET", tx.ctrKey], 1200),
@@ -905,7 +1047,9 @@ async function opVerify(): Promise<void> {
             const elems2 = lr2.reply.value
               .filter((e): e is { kind: "bulk"; value: string } => e.kind === "bulk")
               .map((e) => e.value);
-            const ok = elems2.includes(tx.token) && (cr2.reply.kind === "bulk" ? Number(cr2.reply.value) : 0) >= tx.expectedCtr;
+            const ok =
+              elems2.includes(tx.token) &&
+              (cr2.reply.kind === "bulk" ? Number(cr2.reply.value) : 0) >= tx.expectedCtr;
             sdk.always(
               "rr_multi_atomic_durable",
               ok,
@@ -925,7 +1069,6 @@ async function opVerify(): Promise<void> {
     }
   }
 
-  // 5. Raft term election safety: at most 1 leader per term across all nodes
   for (const c of clients) {
     const info = await getRaftInfo(c, 500);
     if (!info || info.currentTerm <= 0) continue;
@@ -960,6 +1103,8 @@ const WORKLOAD_FEATURES = [
   "list_append",
   "counter_incr",
   "multi_txn",
+  "proxy_burst",
+  "membership_churn",
   "setnx_race",
   "churn_write",
 ] as const;
@@ -971,11 +1116,13 @@ async function workerLoop(
 ): Promise<void> {
   while (true) {
     const weighted: Array<readonly [number, () => Promise<void>]> = [];
-    if (enabled.kv_write) weighted.push([24, () => opKvWrite(workerId)]);
-    if (enabled.list_append) weighted.push([22, () => opListAppend(workerId)]);
-    if (enabled.counter_incr) weighted.push([14, () => opCounterIncr(workerId)]);
+    if (enabled.kv_write) weighted.push([20, () => opKvWrite(workerId)]);
+    if (enabled.list_append) weighted.push([18, () => opListAppend(workerId)]);
+    if (enabled.counter_incr) weighted.push([12, () => opCounterIncr(workerId)]);
     if (enabled.multi_txn) weighted.push([14, () => opMultiTxn(workerId)]);
-    if (enabled.setnx_race) weighted.push([8, () => opSetNxRace()]);
+    if (enabled.proxy_burst) weighted.push([12, () => opProxyBurst()]);
+    if (enabled.membership_churn) weighted.push([10, () => opMembershipChurn()]);
+    if (enabled.setnx_race) weighted.push([6, () => opSetNxRace()]);
     if (enabled.churn_write) weighted.push([6, () => opChurnWrite()]);
     weighted.push([16, () => opVerify()]);
     const action = sdk.drawWeighted(weighted);
@@ -995,9 +1142,14 @@ if (prepared.engine === "legacy") {
 } else if (prepared.engine === "swarm") {
   sdk.explore("workload_engine", "swarm");
   const features = sdk.swarmFeatures(WORKLOAD_FEATURES, {
-    minActive: 2,
-    allOnProbability: 0.2,
-    probabilities: { kv_write: 0.7, list_append: 0.7 },
+    minActive: 3,
+    allOnProbability: 0.25,
+    probabilities: {
+      kv_write: 0.7,
+      list_append: 0.7,
+      membership_churn: 0.75,
+      proxy_burst: 0.7,
+    },
   });
   await Promise.all(
     Array.from({ length: WORKER_COUNT }, (_, i) => workerLoop(i + 1, features))
@@ -1033,6 +1185,20 @@ if (prepared.engine === "legacy") {
         weight: 2,
         apply: async (ctx, s) => {
           await opMultiTxn(ctx.drawInt(1, WORKER_COUNT));
+          s.step += 1;
+        },
+      },
+      proxy_burst: {
+        weight: 2,
+        apply: async (_ctx, s) => {
+          await opProxyBurst();
+          s.step += 1;
+        },
+      },
+      membership_churn: {
+        weight: 2,
+        apply: async (_ctx, s) => {
+          await opMembershipChurn();
           s.step += 1;
         },
       },

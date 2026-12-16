@@ -1961,3 +1961,33 @@ export function minimize(id: string, value: number): void {
 export function cov(edge: string): void {
   defaultSdk.cov(edge);
 }
+
+export async function wipeRestart(service: string): Promise<boolean> {
+  const trimmed = service.trim();
+  if (
+    trimmed.length === 0 ||
+    trimmed.includes("/") ||
+    trimmed.includes("..") ||
+    /\s/.test(trimmed)
+  ) {
+    return false;
+  }
+  const bridgeUrl = (process.env.SAVESCUM_BRIDGE_URL ?? "http://10.89.0.1:5340")
+    .trim()
+    .replace(/\/+$/, "");
+  if (!bridgeUrl) return false;
+  try {
+    const res = await fetch(`${bridgeUrl}/faults/wipe_restart/${encodeURIComponent(trimmed)}`, {
+      method: "POST",
+      headers: { "content-type": "text/plain" },
+      body: "",
+      signal: AbortSignal.timeout(10_000),
+    });
+    if (res.body && typeof res.body.cancel === "function") {
+      await res.body.cancel().catch(() => {});
+    }
+    return res.ok;
+  } catch {
+    return false;
+  }
+}
