@@ -1,0 +1,150 @@
+name: redisraft-jepsen-eval
+
+services:
+  redis1:
+    build:
+      context: ..
+      dockerfile: savescum/redisraft/Dockerfile
+    command:
+      - --port
+      - "6379"
+      - --bind
+      - "0.0.0.0"
+      - --protected-mode
+      - "no"
+      - --dir
+      - "/data"
+      - --dbfilename
+      - "dump.rdb"
+      - --save
+      - ""
+      - --appendonly
+      - "no"
+      - --loglevel
+      - "notice"
+      - --loadmodule
+      - "/usr/local/lib/redisraft.so"
+      - "addr=redis1:6379"
+      - "raft-log-filename=/data/raftlog.db"
+      - "raft-log-fsync=yes"
+      - "quorum-reads=yes"
+      - "follower-proxy=yes"
+      - "raft-log-max-file-size=256kib"
+      - "raft-log-max-cache-size=256kib"
+      - "election-timeout=500"
+      - "request-timeout=200"
+      - "loglevel=info"
+    volumes:
+      - redis1_data:/data
+    ports:
+      - "6379:6379"
+
+  redis2:
+    build:
+      context: ..
+      dockerfile: savescum/redisraft/Dockerfile
+    command:
+      - --port
+      - "6379"
+      - --bind
+      - "0.0.0.0"
+      - --protected-mode
+      - "no"
+      - --dir
+      - "/data"
+      - --dbfilename
+      - "dump.rdb"
+      - --save
+      - ""
+      - --appendonly
+      - "no"
+      - --loglevel
+      - "notice"
+      - --loadmodule
+      - "/usr/local/lib/redisraft.so"
+      - "addr=redis2:6379"
+      - "raft-log-filename=/data/raftlog.db"
+      - "raft-log-fsync=yes"
+      - "quorum-reads=yes"
+      - "follower-proxy=yes"
+      - "raft-log-max-file-size=256kib"
+      - "raft-log-max-cache-size=256kib"
+      - "election-timeout=500"
+      - "request-timeout=200"
+      - "loglevel=info"
+    depends_on:
+      redis1:
+        condition: service_started
+    volumes:
+      - redis2_data:/data
+
+  redis3:
+    build:
+      context: ..
+      dockerfile: savescum/redisraft/Dockerfile
+    command:
+      - --port
+      - "6379"
+      - --bind
+      - "0.0.0.0"
+      - --protected-mode
+      - "no"
+      - --dir
+      - "/data"
+      - --dbfilename
+      - "dump.rdb"
+      - --save
+      - ""
+      - --appendonly
+      - "no"
+      - --loglevel
+      - "notice"
+      - --loadmodule
+      - "/usr/local/lib/redisraft.so"
+      - "addr=redis3:6379"
+      - "raft-log-filename=/data/raftlog.db"
+      - "raft-log-fsync=yes"
+      - "quorum-reads=yes"
+      - "follower-proxy=yes"
+      - "raft-log-max-file-size=256kib"
+      - "raft-log-max-cache-size=256kib"
+      - "election-timeout=500"
+      - "request-timeout=200"
+      - "loglevel=info"
+    depends_on:
+      redis1:
+        condition: service_started
+    volumes:
+      - redis3_data:/data
+
+  driver:
+    build:
+      context: ./driver
+      dockerfile: Dockerfile
+    environment:
+      REDIS_NODES: "redis1:6379,redis2:6379,redis3:6379"
+    depends_on:
+      redis1:
+        condition: service_started
+      redis2:
+        condition: service_started
+      redis3:
+        condition: service_started
+    labels:
+      savescum.role: driver
+      savescum.setup_complete: manual
+      savescum.faults.target: "false"
+      savescum.faults.initial_delay_ms: "200"
+      savescum.faults.min_interval_ms: "500"
+      savescum.faults.max_interval_ms: "1400"
+      savescum.faults.restart_delay_ms: "150"
+      savescum.faults.clock_jump_min_ms: "2000"
+      savescum.faults.clock_jump_max_ms: "15000"
+      savescum.faults.power_loss_mode: "mixed"
+      savescum.faults.power_loss_volume_mib: "64"
+      savescum.faults.swarm: "true"
+
+volumes:
+  redis1_data: {}
+  redis2_data: {}
+  redis3_data: {}
