@@ -438,7 +438,14 @@ interface TxnRecord {
 const ackedTxns: TxnRecord[] = [];
 // Tokens whose writes received a definite server error reply (e.g. -ERR NOLEADER) or confirmed DISCARD
 const abortedListTokensByKey = new Map<string, Map<string, string>>();
+function isDefiniteAbortError(msg: string): boolean {
+  const upper = msg.toUpperCase();
+  if (upper.includes("TIMEOUT") || upper.includes("TIMED OUT")) return false;
+  return true;
+}
+
 function recordAbortedListToken(key: string, tok: string, reason: string): void {
+  if (!isDefiniteAbortError(reason)) return;
   let m = abortedListTokensByKey.get(key);
   if (!m) {
     m = new Map<string, string>();
