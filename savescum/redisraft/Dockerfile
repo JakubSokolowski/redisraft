@@ -1,4 +1,4 @@
-FROM debian:bullseye-slim AS build
+FROM debian:bookworm-slim AS build
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     build-essential \
@@ -19,7 +19,7 @@ RUN curl -fsSL https://github.com/redis/redis/archive/refs/tags/6.0.1.tar.gz \
     | tar -xzf - \
     && mv redis-6.0.1 redis \
     && sed -i '/^#define HAVE_PROC_MAPS/ d' redis/src/config.h \
-    && make -C redis -j"$(nproc)" MALLOC=libc
+    && make -C redis -j"$(nproc)" MALLOC=libc CFLAGS="-O2 -fcommon"
 
 # Copy RedisRaft source from repo root
 COPY . /work/redisraft
@@ -39,9 +39,9 @@ RUN cd /work/redisraft \
     && mkdir -p .build \
     && make -C deps PREFIX=/work/redisraft/.build libuv hiredis raft \
     && touch .build/.deps_installed \
-    && make redisraft.so
+    && make redisraft.so CFLAGS="-g -Wall -std=c99 -fcommon -I/work/redisraft/.build/include -fPIC"
 
-FROM debian:bullseye-slim
+FROM debian:bookworm-slim
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     libbsd0 \
