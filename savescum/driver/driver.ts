@@ -1,5 +1,5 @@
 import * as net from "node:net";
-import * as sdk from "./savescum.ts";
+import * as sdk from "@jakubsokolowski/savescum";
 
 const REDIS_NODES = (
   process.env.REDIS_NODES ??
